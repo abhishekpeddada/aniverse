@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ShopVerse</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="site-header">
+      <a href="#/" class="logo" data-testid="logo">ShopVerse</a>
+      <form class="search" data-testid="search-form" role="search">
+        <input type="search" name="q" placeholder="Search products" aria-label="Search products" data-testid="search-input" />
+        <button type="submit" data-testid="search-button">Search</button>
+      </form>
+      <nav class="nav" data-testid="nav">
+        <a href="#/products" data-testid="nav-products">Shop</a>
+        <span data-testid="nav-guest" class="nav-group">
+          <a href="#/login" data-testid="nav-login">Log in</a>
+          <a href="#/register" data-testid="nav-register">Register</a>
+        </span>
+        <span data-testid="nav-user" class="nav-group" hidden>
+          <a href="#/account" data-testid="nav-account">Hi, <span data-testid="nav-username"></span></a>
+          <button type="button" class="link" data-testid="nav-logout">Log out</button>
+        </span>
+        <a href="#/cart" class="cart-link" data-testid="nav-cart">Cart <span class="badge" data-testid="cart-count">0</span></a>
+      </nav>
+    </header>
+    <main id="app" data-testid="page"></main>
+    <div class="toast" role="status" aria-live="polite" data-testid="toast" hidden></div>
+    <script src="/app.js"></script>
+  </body>
+</html>

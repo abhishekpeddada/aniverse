@@ -1,0 +1,33 @@
+name: E-commerce Playwright tests
+
+on:
+  push:
+    paths: ['ecommerce-playwright/**', '.github/workflows/ecommerce-playwright.yml']
+  pull_request:
+    paths: ['ecommerce-playwright/**']
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ecommerce-playwright
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ecommerce-playwright/package-lock.json
+      - run: npm ci
+      - run: npx playwright install --with-deps
+      - run: npx tsc --noEmit
+      - run: npx playwright test
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: playwright-report
+          path: ecommerce-playwright/playwright-report/
+          retention-days: 14
