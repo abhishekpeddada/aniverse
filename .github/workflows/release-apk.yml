@@ -1,6 +1,6 @@
 name: Release
 
-# Attaches the APK and the Windows/Linux builds that earlier "Build APK" and
+# Attaches the APK and the Linux build that earlier "Build APK" and
 # "Build Desktop" runs already produced to the GitHub release TAG, without
 # rebuilding them, and sets the release notes.
 #
@@ -19,9 +19,9 @@ permissions:
   actions: read
 
 env:
-  SOURCE_RUN_ID: '40674906108'
-  DESKTOP_RUN_ID: '40674906010'
-  TAG: v1.4.2
+  SOURCE_RUN_ID: '51621916850'
+  DESKTOP_RUN_ID: '51621916902'
+  TAG: v1.4.4
 
 jobs:
   release:
@@ -35,11 +35,10 @@ jobs:
           github-token: ${{ github.token }}
           path: dist
 
-      - name: Download Windows and Linux builds
+      - name: Download Linux build
         uses: actions/download-artifact@v4
         with:
-          pattern: aniverse-*-x64
-          merge-multiple: true
+          name: aniverse-linux-x64
           run-id: ${{ env.DESKTOP_RUN_ID }}
           github-token: ${{ github.token }}
           path: dist
@@ -54,33 +53,27 @@ jobs:
           fi
           cd dist
           mv app-release.apk aniverse-android.apk
-          sha256sum aniverse-android.apk aniverse-windows-x64.zip aniverse-linux-x64.tar.gz > SHA256SUMS.txt
+          sha256sum aniverse-android.apk aniverse-linux-x64.tar.gz > SHA256SUMS.txt
           cat > notes.md <<'NOTES'
           ## What's changed
 
-          - **Windows and Linux apps.** Downloads are saved in `Downloads/Aniverse`, and episodes already in that folder (for example copied from your phone, with the same file names) appear in the app when it starts.
-          - **New-episode notifications** for anime in Favorites, Watchlist and watch history, without duplicates. The app asks to be exempted from battery optimization so checks still run when it isn't open.
-          - **Autoplay next** with an "Up next" card and countdown at the end of an episode.
-          - **Skip intro / outro** buttons, for streams and downloaded episodes.
-          - **Auto-rotate** in the player, and watched episodes update right away.
-          - **Download all** button on the anime page; download progress shows on the episode button instead of pop-up messages.
-          - **Seek bar** fixed when it showed 00:00.
+          - **Readable download names.** Each show now has its own folder in `Download/Aniverse` (`Downloads/Aniverse` on Linux), with files like `One Piece/One Piece - E001 (720p).mp4`. You can copy a folder anywhere and still know the show and episode order.
+          - **Existing downloads are renamed** when the app starts, together with their subtitles and skip times.
+          - **Restore still works.** Each folder has a small `aniverse.json` with the anime ID. Keep it with the episodes so the app can recognise them after a reinstall or on another device.
+
+          Copy folders instead of moving them if you still want to play the episodes in the app.
 
           ## Downloads
 
           | Platform | File |
           |---|---|
-          | Android | `aniverse-android.apk` (installs over v1.4.1) |
-          | Windows 10/11 (64-bit) | `aniverse-windows-x64.zip`: unzip, then run `AniVerse\anime_watcher.exe` |
-          | Linux (x64) | `aniverse-linux-x64.tar.gz`: extract, then run `aniverse/anime_watcher`. Needs libmpv (`sudo apt install libmpv2`). |
+          | Android | `aniverse-android.apk` |
+          | Linux (x64) | `aniverse-linux-x64.tar.gz`: extract, then run `aniverse/install.sh`. Needs libmpv (`sudo apt install libmpv2`, or `sudo pacman -S mpv` on Arch). |
 
-          ## Desktop notes
-
-          - Google sign-in isn't available on Windows or Linux yet; history, lists and downloads are saved on the computer.
-          - New-episode notifications are Android-only.
+          There is no Windows build in this release. On Windows, keep using [v1.4.2](https://github.com/abhishekpeddada/aniverse/releases/tag/v1.4.2).
           NOTES
-          gh release upload "$TAG" aniverse-android.apk aniverse-windows-x64.zip \
+          gh release upload "$TAG" aniverse-android.apk \
             aniverse-linux-x64.tar.gz SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --clobber
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
-            --title "AniVerse $TAG" --notes-file notes.md
+            --title "AniVerse $TAG" --notes-file notes.md --latest
