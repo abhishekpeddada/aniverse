@@ -82,6 +82,17 @@ flutter build apk --release
 3. Download and place configuration files in the appropriate directories
 4. Enable Google Sign-In in Firebase Console
 
+## Downloaded Episodes
+
+Each show gets its own folder in `Downloads/Aniverse`:
+
+```
+Aniverse/One Piece/One Piece - E001 (720p).mp4
+Aniverse/One Piece/aniverse.json
+```
+
+Copy a show's folder anywhere to watch it in another player. Keep `aniverse.json` with it: it holds the anime ID the app uses to recognise the episodes, for example after a reinstall or on another device.
+
 ## Keyboard Controls (Windows and Linux)
 
 | Key | Action |

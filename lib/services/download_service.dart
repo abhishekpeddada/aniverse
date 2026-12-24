@@ -8,6 +8,7 @@ import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:permission_handler/permission_handler.dart';
 import '../models/download_model.dart';
 import '../models/anime_model.dart';
+import 'download_files.dart';
 import 'download_storage_service.dart';
 import 'anime_api_service.dart';
 import 'hls_downloader.dart';
@@ -80,82 +81,141 @@ class DownloadService {
       final dir = Directory(path);
       if (!await dir.exists()) return;
 
-      final files = dir.listSync().whereType<File>().where((f) => f.path.endsWith('.mp4'));
-      final existingDownloads = _storage.getAllDownloads();
       final restoredDownloads = <Download>[];
 
-      for (final file in files) {
+      for (final found in DownloadFiles.scan(path)) {
+        final file = found.file;
+        final animeId = found.animeId;
+        final epNum = found.episodeNumber;
+        final existingDownloads = _storage.getAllDownloads();
+
         // Skip if path already exists in DB
         if (existingDownloads.any((d) => d.filePath == file.path)) continue;
 
-        final filename = file.path.split(Platform.pathSeparator).last;
-        
-        // Match format: {animeId}_ep{number}_{quality}.mp4
-        // Example: 2KFMXxqRZErcC3ej3_ep1_720p.mp4
-        // We use non-greedy matching for the first part in case ID has similar pattern, 
-        // but 'ep' sequence is distinctive enough with underscores.
-        final regex = RegExp(r'^(.+)_ep(\d+)_(.+)\.mp4$');
-        final match = regex.firstMatch(filename);
-        
-        if (match != null) {
-           final animeId = match.group(1)!;
-           final epNum = int.tryParse(match.group(2)!) ?? 1;
-           final quality = match.group(3)!;
-           
-           // Skip if this episode is currently being downloaded (to avoid creating duplicates)
-           final episodeKey = '${animeId}_ep$epNum';
-           if (_processingEpisodes.contains(episodeKey)) {
-             debugPrint('Skipping import of $filename - episode is currently being downloaded');
-             continue;
-           }
-           
-           // Also check if there's already a download for this anime+episode (any status)
-           if (existingDownloads.any((d) => d.animeId == animeId && d.episodeNumber == epNum)) {
-             debugPrint('Skipping import of $filename - download record already exists for episode');
-             continue;
-           }
-           
-           // We can't recover the exact Episode ID from filename, so we generate a consistent one
-           // But we DO have the real Anime ID and Episode Number, which allows us to match in UI.
-           final id = 'restored_${filename.hashCode}';
-           
-           final download = Download(
-             id: id,
-             animeId: animeId, // Use REAL Anime ID
-             animeTitle: 'Restored ($animeId)', // We don't have title, use ID
-             // The app's own episode id shape, so the restored file
-             // matches its episode in the anime's episode list.
-             episodeId: animeId.startsWith('raiden_') ? animeId : '$animeId-$epNum',
-             episodeNumber: epNum,
-             downloadUrl: 'file://${file.path}', 
-             quality: quality,
-             status: DownloadStatus.completed,
-             filePath: file.path,
-             totalBytes: await file.length(),
-             downloadedBytes: await file.length(),
-             createdAt: await file.lastModified(),
-             completedAt: await file.lastModified(),
-           );
-           
-           await _storage.saveDownload(download);
-           restoredDownloads.add(download);
-           debugPrint('Restored orphaned download: $filename (Anime: $animeId, Ep: $epNum)');
+        final filename = file.path.substring(path.length + 1);
+
+        // Skip if this episode is currently being downloaded (to avoid creating duplicates)
+        if (_processingEpisodes.contains('${animeId}_ep$epNum')) {
+          debugPrint('Skipping import of $filename - episode is currently being downloaded');
+          continue;
         }
+
+        // Also check if there's already a download for this anime+episode (any status)
+        final sameEpisode = existingDownloads
+            .where((d) => d.animeId == animeId && d.episodeNumber == epNum)
+            .toList();
+        if (sameEpisode.isNotEmpty) {
+          // If its file is gone, e.g. moved away and copied back into a show
+          // folder, point the record at this one.
+          final playable = sameEpisode.any(
+              (d) => d.filePath != null && File(d.filePath!).existsSync());
+          final completed = sameEpisode
+              .where((d) => d.status == DownloadStatus.completed)
+              .toList();
+          if (!playable && completed.isNotEmpty) {
+            final size = await file.length();
+            await _storage.updateDownload(completed.first.copyWith(
+              filePath: file.path,
+              quality: found.quality,
+              totalBytes: size,
+              downloadedBytes: size,
+            ));
+            debugPrint('Relinked $filename to its existing download');
+          } else {
+            debugPrint('Skipping import of $filename - download record already exists for episode');
+          }
+          continue;
+        }
+
+        // We can't recover the exact Episode ID from the file, so we generate a consistent one
+        // But we DO have the real Anime ID and Episode Number, which allows us to match in UI.
+        final download = Download(
+          id: 'restored_${filename.hashCode}',
+          animeId: animeId, // Use REAL Anime ID
+          // Old-style files don't have the title, use ID
+          animeTitle: found.animeTitle ?? 'Restored ($animeId)',
+          animeImage: found.animeImage,
+          // The app's own episode id shape, so the restored file
+          // matches its episode in the anime's episode list.
+          episodeId: animeId.startsWith('raiden_') ? animeId : '$animeId-$epNum',
+          episodeNumber: epNum,
+          downloadUrl: 'file://${file.path}',
+          quality: found.quality,
+          status: DownloadStatus.completed,
+          filePath: file.path,
+          totalBytes: await file.length(),
+          downloadedBytes: await file.length(),
+          createdAt: await file.lastModified(),
+          completedAt: await file.lastModified(),
+        );
+
+        await _storage.saveDownload(download);
+        restoredDownloads.add(download);
+        debugPrint('Restored orphaned download: $filename (Anime: $animeId, Ep: $epNum)');
       }
-      
+
+      await _organizeLegacyDownloads(path);
+
       // Also check if we have any existing restored downloads that need metadata
       final existingRestored = _storage.getAllDownloads().where((d) => 
           d.id.startsWith('restored_') && 
           d.animeTitle.startsWith('Restored (')
       );
-      restoredDownloads.addAll(existingRestored);
+      // Files in a show folder already have their title.
+      final untitled = {
+        for (final d in restoredDownloads)
+          if (d.animeTitle.startsWith('Restored (')) d.id: d,
+        for (final d in existingRestored) d.id: d,
+      }.values.toList();
 
-      // Fetch metadata for restored downloads in background
-      if (restoredDownloads.isNotEmpty) {
-        _fetchMetadataForRestored(restoredDownloads);
+      // Fetch metadata for restored downloads in background, then file them
+      // under the title that was found.
+      if (untitled.isNotEmpty) {
+        unawaited(_fetchMetadataForRestored(untitled)
+            .then((_) => _organizeLegacyDownloads(path)));
       }
     } catch (e) {
       debugPrint('Failed to import orphaned downloads: $e');
+    }
+  }
+
+  /// Moves completed downloads saved by versions up to 1.4.3 into a folder per
+  /// show. Files that can't be moved stay where they are and keep playing.
+  Future<void> _organizeLegacyDownloads(String root) async {
+    for (final d in _storage.getCompletedDownloads()) {
+      if (d.animeTitle.startsWith('Restored (')) continue; // No title yet
+      if (_processingEpisodes.contains('${d.animeId}_ep${d.episodeNumber}')) {
+        continue;
+      }
+      try {
+        final moved = DownloadFiles.moveLegacy(root, d,
+            knownPaths: _knownPaths(d.animeId));
+        if (moved != null) {
+          await _storage.updateDownload(d.copyWith(filePath: moved));
+        }
+      } catch (e) {
+        debugPrint('Could not move ${d.filePath}: $e');
+      }
+    }
+  }
+
+  List<String> _knownPaths(String animeId) => [
+        for (final d in _storage.getAllDownloads())
+          if (d.animeId == animeId && d.filePath != null) d.filePath!,
+      ];
+
+  /// Where to save [download]. A partial file from an older version is
+  /// continued in place, and moved to the show's folder once complete.
+  Future<String> _filePathFor(Download download) async {
+    final root = await _getDownloadPath();
+    final legacy = DownloadFiles.legacyPath(root, download);
+    if (await File(legacy).exists()) return legacy;
+    try {
+      return DownloadFiles.episodePath(root, download,
+          knownPaths: _knownPaths(download.animeId));
+    } on FileSystemException catch (e) {
+      debugPrint('Could not set up the show folder: $e');
+      return legacy;
     }
   }
 
@@ -174,7 +234,10 @@ class DownloadService {
            final relevant = orphans.where((d) => d.animeId == animeId);
            
            for (final download in relevant) {
-             final updated = download.copyWith(
+             // Re-read it: it may have changed or been deleted meanwhile.
+             final current = _storage.getDownload(download.id);
+             if (current == null) continue;
+             final updated = current.copyWith(
                animeTitle: anime.title,
                animeImage: anime.image,
              );
@@ -433,9 +496,7 @@ class DownloadService {
 
       await _startForegroundService();
 
-      final downloadPath = await _getDownloadPath();
-      final fileName = '${animeId}_ep${episodeNumber}_$quality.mp4';
-      final filePath = '$downloadPath${Platform.pathSeparator}$fileName';
+      final filePath = await _filePathFor(download);
 
       final cancelToken = CancelToken();
       _cancelTokens[downloadId] = cancelToken;
@@ -566,9 +627,7 @@ class DownloadService {
         return;
       }
 
-      final downloadPath = await _getDownloadPath();
-      final fileName = '${download.animeId}_ep${download.episodeNumber}_${download.quality}.mp4';
-      final filePath = '$downloadPath${Platform.pathSeparator}$fileName';
+      final filePath = await _filePathFor(download);
       final file = File(filePath);
       
       int existingBytes = 0;
@@ -699,7 +758,7 @@ class DownloadService {
 
   /// Where the subtitle for the video at [videoPath] is stored.
   static String subtitlePathFor(String videoPath) =>
-      '${videoPath.replaceFirst(RegExp(r'\.[^./]+$'), '')}.vtt';
+      DownloadFiles.subtitlePathFor(videoPath);
 
   Future<void> _downloadHls({
     required Download download,
@@ -751,8 +810,7 @@ class DownloadService {
   /// HLS downloads can't resume by byte range and their stream URLs expire,
   /// so resolve a fresh stream and download it again.
   Future<void> _resumeHls(Download download) async {
-    final filePath = '${await _getDownloadPath()}${Platform.pathSeparator}'
-        '${download.animeId}_ep${download.episodeNumber}_${download.quality}.mp4';
+    final filePath = await _filePathFor(download);
     final cancelToken = CancelToken();
     _cancelTokens[download.id] = cancelToken;
 
@@ -873,6 +931,12 @@ class DownloadService {
     }
 
     await _storage.deleteDownload(downloadId);
+    // Other records may be downloads about to write to the show's folder.
+    if (download?.filePath != null &&
+        !_storage.getAllDownloads().any((d) => d.animeId == download!.animeId)) {
+      DownloadFiles.removeFolderIfEmpty(
+          await _getDownloadPath(), download!.filePath!);
+    }
     _cleanup(downloadId);
   }
 

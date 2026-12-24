@@ -12,6 +12,26 @@ permissions:
   contents: read
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      # widget_test.dart is still the unused template from `flutter create`.
+      - name: Run tests
+        run: flutter test $(ls test/*_test.dart | grep -v widget_test.dart)
+
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 45
