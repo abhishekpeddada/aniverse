@@ -1,10 +1,11 @@
 import 'dart:io';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive/hive.dart';
+// ignore: depend_on_referenced_packages
+import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:AniVerse/models/anime_model.dart';
 import 'package:AniVerse/models/download_model.dart';
 import 'package:AniVerse/services/anime_api_service.dart';
@@ -16,6 +17,14 @@ class _FakeApi extends Fake implements AnimeApiService {
   Future<Map<String, dynamic>?> getAnimeInfo(String id) async => {
         'anime': Anime(id: id, title: 'Found Title'),
       };
+}
+
+class _FakePaths extends PathProviderPlatform {
+  _FakePaths(this.downloads);
+  final String downloads;
+
+  @override
+  Future<String?> getDownloadsPath() async => downloads;
 }
 
 /// Runs the real service against a temporary downloads folder and database.
@@ -32,10 +41,7 @@ void main() {
     Directory(root).createSync();
     Hive.init('${temp.path}/db');
     await Hive.openBox<Download>('downloads');
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(
-            const MethodChannel('plugins.flutter.io/path_provider'),
-            (call) async => temp.path);
+    PathProviderPlatform.instance = _FakePaths(temp.path);
   });
   tearDown(() async {
     await Hive.close();
