@@ -18,98 +18,44 @@ final raidenApiServiceProvider = Provider((ref) => RaidenApiService());
 // Search Results Provider
 final searchQueryProvider = StateProvider<String>((ref) => '');
 
-final searchResultsProvider = FutureProvider<List<Anime>>((ref) async {
+final searchResultsProvider = FutureProvider.autoDispose<List<Anime>>((ref) async {
   final query = ref.watch(searchQueryProvider);
-  if (query.isEmpty) return [];
+  final tag = RegExp(r'#raiden', caseSensitive: false);
+  final term = query.replaceAll(tag, '').trim();
+  if (term.isEmpty) return [];
 
-  final apiService = ref.watch(animeApiServiceProvider);
-  final raidenService = ref.watch(raidenApiServiceProvider);
+  final local = ref.watch(localSettingsProvider);
+  final prefs = ref.watch(userPreferencesProvider).valueOrNull;
+  final allowAdult = prefs?['allowAdult'] == true || local['allowAdult'] == true;
+  final api = ref.watch(animeApiServiceProvider);
+  final raiden = ref.watch(raidenApiServiceProvider);
+  var disposed = false;
+  ref.onDispose(() => disposed = true);
 
-  final localSettings = ref.watch(localSettingsProvider);
-  final firebasePrefs = ref.watch(userPreferencesProvider).valueOrNull;
-
-  final allowAdult = (firebasePrefs?['allowAdult'] == true) ||
-      (localSettings['allowAdult'] == true);
-
-  final forceRaidenSearch = query.toLowerCase().contains('#raiden');
-  final cleanQuery =
-      query.replaceAll(RegExp(r'#raiden', caseSensitive: false), '').trim();
-
-  debugPrint('Search query: $cleanQuery (force Raiden: $forceRaidenSearch)');
-  debugPrint('Firebase prefs: ${firebasePrefs?['allowAdult']}');
-  debugPrint('Local settings: ${localSettings['allowAdult']}');
-  debugPrint('Final allowAdult: $allowAdult');
-
-  if (forceRaidenSearch && allowAdult) {
-    debugPrint('Force Raiden search requested');
-    try {
-      final raidenResults = await raidenService.searchAdultAnime(cleanQuery);
-
-      if (raidenResults.isNotEmpty) {
-        final raidenDataCache = ref.read(raidenAnimeDataProvider.notifier);
-        final currentCache = ref.read(raidenAnimeDataProvider);
-        final updatedCache =
-            Map<String, Map<String, dynamic>>.from(currentCache);
-        final storage = ref.read(storageServiceProvider);
-
-        for (var raidenData in raidenResults) {
-          final anime = RaidenDataConverter.fromRaidenResult(raidenData);
-          updatedCache[anime.id] = raidenData;
-          // Persist to storage
-          await storage.cacheRaidenData(anime.id, raidenData);
-        }
-
-        raidenDataCache.state = updatedCache;
-        final raidenAnime =
-            RaidenDataConverter.fromRaidenResultsList(raidenResults);
-
-        debugPrint('Raiden returned ${raidenAnime.length} results');
-        return raidenAnime;
-      }
-    } catch (e) {
-      debugPrint('Raiden API failed: $e');
-    }
-    return [];
-  }
-
-  // Search AllAnime first
-  final allAnimeResults =
-      await apiService.searchAnime(cleanQuery, allowAdult: allowAdult);
-  debugPrint('AllAnime returned ${allAnimeResults.length} results');
-
-  // If adult mode is ON and AllAnime returned no results, try Raiden as fallback
-  if (allowAdult && allAnimeResults.isEmpty) {
-    debugPrint('No AllAnime results - trying Raiden API as fallback');
-    try {
-      final raidenResults = await raidenService.searchAdultAnime(cleanQuery);
-
-      if (raidenResults.isNotEmpty) {
-        final raidenDataCache = ref.read(raidenAnimeDataProvider.notifier);
-        final currentCache = ref.read(raidenAnimeDataProvider);
-        final updatedCache =
-            Map<String, Map<String, dynamic>>.from(currentCache);
-        final storage = ref.read(storageServiceProvider);
-
-        for (var raidenData in raidenResults) {
-          final anime = RaidenDataConverter.fromRaidenResult(raidenData);
-          updatedCache[anime.id] = raidenData;
-          // Persist to storage
-          await storage.cacheRaidenData(anime.id, raidenData);
-        }
-
-        raidenDataCache.state = updatedCache;
-        final raidenAnime =
-            RaidenDataConverter.fromRaidenResultsList(raidenResults);
-
-        debugPrint('Raiden returned ${raidenAnime.length} results');
-        return raidenAnime;
-      }
-    } catch (e) {
-      debugPrint('Raiden API failed: $e');
+  if (!allowAdult || !tag.hasMatch(query)) {
+    final items = await api.searchAnime(term, allowAdult: allowAdult);
+    if (disposed || items.isNotEmpty || !allowAdult) {
+      return items;
     }
   }
 
-  return allAnimeResults;
+  final result = await raiden.searchAdultAnime(term);
+  if (disposed) return [];
+  final storage = ref.read(storageServiceProvider);
+  final additions = <String, Map<String, dynamic>>{};
+  final items = <Anime>[];
+  for (final entry in result) {
+    final anime = RaidenDataConverter.fromRaidenResult(entry);
+    items.add(anime);
+    additions[anime.id] = entry;
+    await storage.cacheRaidenData(anime.id, entry);
+    if (disposed) return [];
+  }
+  if (additions.isNotEmpty) {
+    final cache = ref.read(raidenAnimeDataProvider.notifier);
+    cache.state = {...cache.state, ...additions};
+  }
+  return items;
 });
 
 // Anime Details Provider
