@@ -181,6 +181,67 @@ seg2.m4s
     expect(HlsDownloader.variants('#EXTM3U\n#EXTINF:1,\na.ts', base), isEmpty);
   });
 
+  group('separate audio', () {
+    const master = '#EXTM3U\n'
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",LANGUAGE="de",DEFAULT=NO,URI="a0/i.m3u8"\n'
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",LANGUAGE="ja",DEFAULT=YES,URI="a1/i.m3u8"\n'
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",LANGUAGE="en",DEFAULT=NO,URI="a2/i.m3u8"\n'
+        '#EXT-X-STREAM-INF:BANDWIDTH=5,RESOLUTION=1920x1080,AUDIO="aud"\n1080/i.m3u8\n'
+        '#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=640x360\n360/i.m3u8\n';
+    List<int> fixture(String name) =>
+        File('test/fixtures/$name.ts').readAsBytesSync();
+
+    test('the track matches the language, else it is the default', () {
+      String? pick(String? language, [String variant = '1080/i.m3u8']) =>
+          HlsDownloader.separateAudio(
+                  master, base, base.resolve(variant), language)
+              ?.path;
+      expect(pick('en'), '/hls/a2/i.m3u8');
+      expect(pick('ja'), '/hls/a1/i.m3u8');
+      expect(pick('fr'), '/hls/a1/i.m3u8');
+      expect(pick(null), '/hls/a1/i.m3u8');
+      expect(pick('en', '360/i.m3u8'), isNull);
+    });
+
+    Future<void> run(String out, String audioPlaylist, List<int> audio) =>
+        HlsDownloader(Dio()
+              ..httpClientAdapter = _BytesAdapter({
+                '$base': utf8.encode(master),
+                'https://cdn.example/hls/1080/i.m3u8':
+                    utf8.encode('#EXTM3U\n#EXTINF:0.4,\ns0.ts'),
+                'https://cdn.example/hls/a2/i.m3u8': utf8.encode(audioPlaylist),
+                'https://cdn.example/hls/1080/s0.ts': fixture('video'),
+                'https://cdn.example/hls/a2/s0.ts': audio,
+              }))
+            .download(
+          playlistUrl: '$base',
+          outputPath: out,
+          headers: const {},
+          audioLanguage: 'en',
+        );
+
+    test('is merged into the video', () async {
+      final dir = await Directory.systemTemp.createTemp('hls_test');
+      final out = '${dir.path}/out.mp4';
+      await run(out, '#EXTM3U\n#EXTINF:0.4,\ns0.ts', fixture('audio'));
+      // merged.ts was checked with ffmpeg: both tracks decode without errors.
+      expect(await File(out).readAsBytes(), fixture('merged'));
+      await dir.delete(recursive: true);
+    });
+
+    test('fails instead of saving a silent video', () async {
+      final dir = await Directory.systemTemp.createTemp('hls_test');
+      final out = '${dir.path}/out.mp4';
+      const ok = '#EXTM3U\n#EXTINF:0.4,\ns0.ts';
+      await expectLater(
+          run(out, ok, utf8.encode('not a segment')), throwsFormatException);
+      await expectLater(run(out, '$ok\n#EXTINF:4,\ns1.ts\n#EXTINF:4,\ns2.ts',
+          fixture('audio')), throwsFormatException);
+      expect(dir.listSync(), isEmpty);
+      await dir.delete(recursive: true);
+    });
+  });
+
   test('decryptSegment reverses AES-128-CBC with PKCS7', () {
     final key = Uint8List.fromList(List.generate(16, (i) => i * 3));
     final iv = HlsDownloader.sequenceIv(42);
@@ -202,6 +263,23 @@ seg2.m4s
 
 /// Serves fixed bodies by URL after a random delay, so parallel requests
 /// finish out of order. Unknown URLs return 404.
+class _BytesAdapter implements HttpClientAdapter {
+  _BytesAdapter(this.bodies);
+
+  final Map<String, List<int>> bodies;
+
+  @override
+  Future<ResponseBody> fetch(RequestOptions options,
+      Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
+    final body = bodies[options.uri.toString()];
+    if (body == null) return ResponseBody.fromString('', 404);
+    return ResponseBody.fromBytes(body, 200);
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
+
 class _FakeAdapter implements HttpClientAdapter {
   _FakeAdapter(this.bodies);
 

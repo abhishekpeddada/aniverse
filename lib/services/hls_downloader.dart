@@ -6,6 +6,8 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:pointycastle/export.dart';
 
+import 'ts_audio_merger.dart';
+
 /// One quality of a master playlist.
 class HlsVariant {
   const HlsVariant(this.height, this.bandwidth, this.uri);
@@ -43,6 +45,7 @@ class HlsMediaPlaylist {
 ///
 /// MPEG-TS segments (and fMP4 segments after their init segment) can be
 /// joined byte for byte into a playable file, so no remuxing is needed.
+/// Audio from a separate playlist is merged into each MPEG-TS segment.
 ///
 /// An unfinished download stays in `<output>.part`, with how far it got in
 /// `<output>.part.json`, and the next attempt continues from there.
@@ -72,18 +75,24 @@ class HlsDownloader {
     }
   }
 
+  /// [audioLanguage] ('ja' or 'en') picks the audio when the stream has
+  /// several; without a match it's the stream's default.
   Future<void> download({
     required String playlistUrl,
     required String outputPath,
     required Map<String, String> headers,
+    String? audioLanguage,
     CancelToken? cancelToken,
     void Function(int done, int total, int bytes)? onProgress,
   }) async {
     var mediaUri = Uri.parse(playlistUrl);
     var playlist = await _getText(mediaUri, headers, cancelToken);
 
+    Uri? audioUri;
     if (playlist.contains('#EXT-X-STREAM-INF')) {
-      mediaUri = bestVariant(playlist, mediaUri);
+      final master = playlist, masterUri = mediaUri;
+      mediaUri = bestVariant(master, masterUri);
+      audioUri = separateAudio(master, masterUri, mediaUri, audioLanguage);
       playlist = await _getText(mediaUri, headers, cancelToken);
     }
 
@@ -93,9 +102,24 @@ class HlsDownloader {
     }
 
     final segments = media.segments;
+    var audioSegments = const <HlsSegment>[];
+    var audioId = '';
+    if (audioUri != null) {
+      final audioPlaylist = await _getText(audioUri, headers, cancelToken);
+      final audio = parseMediaPlaylist(audioPlaylist, audioUri);
+      if (media.initSegment != null ||
+          audio.initSegment != null ||
+          !_lineUp(playlist, audioPlaylist)) {
+        // Better no file than one without sound.
+        throw const FormatException('Unsupported separate audio stream');
+      }
+      audioSegments = audio.segments;
+      // Languages share segment names; their folder tells them apart.
+      audioId = audioUri.pathSegments.reversed.take(2).join('/');
+    }
     final partFile = _partFile(outputPath);
     final stateFile = _stateFile(outputPath);
-    final fingerprint = _fingerprint(media, playlist);
+    final fingerprint = _fingerprint(media, playlist, audioId);
     final saved = await _savedProgress(partFile, stateFile, fingerprint);
     var done = saved?.segments ?? 0;
     var bytes = saved?.bytes ?? 0;
@@ -120,9 +144,16 @@ class HlsDownloader {
 
     // Capture each result or error, so a failure doesn't surface as an
     // unhandled error from the other requests still in flight.
+    Future<Uint8List> fetchWithAudio(int index) async {
+      if (index >= audioSegments.length) return fetch(segments[index]);
+      final parts = await Future.wait(
+          [fetch(segments[index]), fetch(audioSegments[index])]);
+      return TsAudioMerger.merge(parts[0], parts[1]);
+    }
+
     Future<({Uint8List? data, Object? error, StackTrace? stack})> settle(
-            HlsSegment segment) =>
-        fetch(segment).then(
+            int index) =>
+        fetchWithAudio(index).then(
           (data) => (data: data, error: null, stack: null),
           onError: (Object e, StackTrace s) => (data: null, error: e, stack: s),
         );
@@ -143,7 +174,7 @@ class HlsDownloader {
       var next = done;
       while (done < segments.length) {
         while (next < segments.length && inFlight.length < _parallelSegments) {
-          inFlight.add(settle(segments[next++]));
+          inFlight.add(settle(next++));
         }
 
         final result = await inFlight.removeAt(0);
@@ -178,7 +209,8 @@ class HlsDownloader {
   /// Identifies a playlist's content, so a partial file is only continued
   /// with the same segments. Leaves out hosts and queries, which change when
   /// the stream is looked up again.
-  static String _fingerprint(HlsMediaPlaylist media, String playlist) {
+  static String _fingerprint(
+      HlsMediaPlaylist media, String playlist, String audioId) {
     String name(Uri uri) =>
         uri.pathSegments.isEmpty ? '' : uri.pathSegments.last;
     final durations = RegExp(r'#EXTINF:([\d.]+)')
@@ -189,6 +221,7 @@ class HlsDownloader {
       media.segments.length,
       durations,
       for (final s in media.segments) name(s.uri),
+      if (audioId.isNotEmpty) audioId,
     ].join('|')));
     return base64.encode(digest);
   }
@@ -238,6 +271,63 @@ class HlsDownloader {
     }
     return byHeight.values.toList()
       ..sort((a, b) => b.height.compareTo(a.height));
+  }
+
+  /// The separate audio playlist that goes with [variant], or null if its
+  /// audio is part of the video.
+  @visibleForTesting
+  static Uri? separateAudio(
+      String master, Uri masterUri, Uri variant, String? language) {
+    final lines = master
+        .split('\n')
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty)
+        .toList();
+    String? group;
+    for (var i = 0; i < lines.length - 1; i++) {
+      if (lines[i].startsWith('#EXT-X-STREAM-INF') &&
+          masterUri.resolve(lines[i + 1]) == variant) {
+        group = _attribute(lines[i], 'AUDIO');
+        break;
+      }
+    }
+    if (group == null) return null;
+    final tracks = lines
+        .where((l) =>
+            l.startsWith('#EXT-X-MEDIA:') &&
+            _attribute(l, 'TYPE') == 'AUDIO' &&
+            _attribute(l, 'GROUP-ID') == group)
+        .toList();
+    if (tracks.isEmpty) return null;
+    // "ja" also matches "jpn" and "ja-JP".
+    bool inLanguage(String track) =>
+        language != null &&
+        (_attribute(track, 'LANGUAGE') ?? '')
+            .toLowerCase()
+            .startsWith(language == 'ja' ? RegExp('ja|jp') : RegExp(language));
+    final track = tracks.firstWhere(inLanguage,
+        orElse: () => tracks.firstWhere(
+            (t) => _attribute(t, 'DEFAULT') == 'YES',
+            orElse: () => tracks.first));
+    final uri = _attribute(track, 'URI');
+    return uri == null ? null : masterUri.resolve(uri);
+  }
+
+  /// Whether the segments of two playlists cover the same stretches of time,
+  /// so they can be merged one by one.
+  static bool _lineUp(String video, String audio) {
+    List<double> durations(String playlist) => [
+          for (final m in RegExp(r'#EXTINF:([\d.]+)').allMatches(playlist))
+            double.parse(m.group(1)!),
+        ];
+    final v = durations(video), a = durations(audio);
+    if ((v.length - a.length).abs() > 1) return false;
+    var drift = 0.0;
+    for (var i = 0; i < v.length - 1 && i < a.length - 1; i++) {
+      drift += v[i] - a[i];
+      if (drift.abs() > 2) return false;
+    }
+    return true;
   }
 
   /// Picks the highest-bandwidth variant of a master playlist.
@@ -336,7 +426,7 @@ class HlsDownloader {
   }
 
   static String? _attribute(String line, String name) {
-    final match = RegExp('$name=("([^"]*)"|[^,]*)').firstMatch(line);
+    final match = RegExp('[:,]\\s*$name=("([^"]*)"|[^,]*)').firstMatch(line);
     if (match == null) return null;
     return match.group(2) ?? match.group(1);
   }

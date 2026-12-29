@@ -773,6 +773,7 @@ class DownloadService {
       playlistUrl: url,
       outputPath: filePath,
       headers: headers,
+      audioLanguage: download.quality.startsWith('dub') ? 'en' : 'ja',
       cancelToken: cancelToken,
       onProgress: (done, total, bytes) {
         final progress = done / total;

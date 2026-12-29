@@ -924,6 +924,13 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
         _hasPlayedSuccessfully = false; // Reset success flag for new source
       });
 
+      // Some streams hold several languages, with Japanese as the default
+      // even for the dub.
+      if (player.platform case final NativePlayer native) {
+        await native.setProperty(
+            'alang', _translationType == 'dub' ? 'en,eng' : 'ja,jpn');
+      }
+
       await player.open(
         Media(videoUrl, httpHeaders: headers),
         play: false,
