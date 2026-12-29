@@ -12,7 +12,7 @@ final downloadStorageServiceProvider = Provider<DownloadStorageService>((ref) {
 });
 
 final downloadServiceProvider = Provider<DownloadService>((ref) {
-  final dio = Dio();
+  final dio = Dio(BaseOptions(connectTimeout: const Duration(seconds: 15)));
   final storage = ref.watch(downloadStorageServiceProvider);
   final notifications = FlutterLocalNotificationsPlugin();
   final animeApi = ref.watch(animeApiServiceProvider);

@@ -1,8 +1,19 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:pointycastle/export.dart';
+
+/// One quality of a master playlist.
+class HlsVariant {
+  const HlsVariant(this.height, this.bandwidth, this.uri);
+
+  final int height;
+  final int bandwidth;
+  final Uri uri;
+}
 
 /// One media segment of an HLS playlist.
 @visibleForTesting
@@ -32,6 +43,9 @@ class HlsMediaPlaylist {
 ///
 /// MPEG-TS segments (and fMP4 segments after their init segment) can be
 /// joined byte for byte into a playable file, so no remuxing is needed.
+///
+/// An unfinished download stays in `<output>.part`, with how far it got in
+/// `<output>.part.json`, and the next attempt continues from there.
 class HlsDownloader {
   HlsDownloader(this._dio);
 
@@ -41,6 +55,22 @@ class HlsDownloader {
   /// fetching several at once hides per-request latency; they are still
   /// written to the file in order.
   static const _parallelSegments = 6;
+
+  /// How long a request may go without receiving anything before it's retried.
+  static const _stallTimeout = Duration(seconds: 15);
+
+  /// Finished segments between two saves of the progress file.
+  static const _saveEvery = 10;
+
+  static File _partFile(String outputPath) => File('$outputPath.part');
+  static File _stateFile(String outputPath) => File('$outputPath.part.json');
+
+  /// Deletes what an unfinished download of [outputPath] left behind.
+  static Future<void> deletePartial(String outputPath) async {
+    for (final file in [_partFile(outputPath), _stateFile(outputPath)]) {
+      if (await file.exists()) await file.delete();
+    }
+  }
 
   Future<void> download({
     required String playlistUrl,
@@ -62,11 +92,23 @@ class HlsDownloader {
       throw const FormatException('HLS playlist has no segments');
     }
 
-    final partFile = File('$outputPath.part');
-    final sink = partFile.openWrite();
+    final segments = media.segments;
+    final partFile = _partFile(outputPath);
+    final stateFile = _stateFile(outputPath);
+    final fingerprint = _fingerprint(media, playlist);
+    final saved = await _savedProgress(partFile, stateFile, fingerprint);
+    var done = saved?.segments ?? 0;
+    var bytes = saved?.bytes ?? 0;
+
+    final out = await partFile.open(mode: FileMode.append);
     // Futures, so segments sharing a key fetch it once even when in parallel.
     final keys = <Uri, Future<Uint8List>>{};
-    var bytes = 0;
+
+    Future<void> saveProgress() async {
+      await out.flush();
+      await stateFile.writeAsString(jsonEncode(
+          {'fingerprint': fingerprint, 'segments': done, 'bytes': bytes}));
+    }
 
     Future<Uint8List> fetch(HlsSegment segment) async {
       final data = await _getBytes(segment.uri, headers, cancelToken);
@@ -86,17 +128,20 @@ class HlsDownloader {
         );
 
     try {
-      if (media.initSegment != null) {
+      await out.truncate(bytes);
+      await out.setPosition(bytes);
+      if (done > 0) onProgress?.call(done, segments.length, bytes);
+
+      if (media.initSegment != null && done == 0) {
         final init = await _getBytes(media.initSegment!, headers, cancelToken);
-        sink.add(init);
+        await out.writeFrom(init);
         bytes += init.length;
       }
 
-      final segments = media.segments;
       final inFlight =
           <Future<({Uint8List? data, Object? error, StackTrace? stack})>>[];
-      var next = 0;
-      for (var i = 0; i < segments.length; i++) {
+      var next = done;
+      while (done < segments.length) {
         while (next < segments.length && inFlight.length < _parallelSegments) {
           inFlight.add(settle(segments[next++]));
         }
@@ -106,19 +151,93 @@ class HlsDownloader {
           Error.throwWithStackTrace(result.error!, result.stack!);
         }
 
-        sink.add(result.data!);
+        await out.writeFrom(result.data!);
         bytes += result.data!.length;
-        onProgress?.call(i + 1, segments.length, bytes);
+        done++;
+        if (done % _saveEvery == 0) await saveProgress();
+        onProgress?.call(done, segments.length, bytes);
       }
 
-      await sink.flush();
-      await sink.close();
+      await out.flush();
+      await out.close();
       await partFile.rename(outputPath);
+      if (await stateFile.exists()) await stateFile.delete();
     } catch (_) {
-      await sink.close();
-      if (await partFile.exists()) await partFile.delete();
+      // Keep the finished segments for the next attempt.
+      try {
+        if (done > 0) await saveProgress();
+        await out.close();
+        if (done == 0) await deletePartial(outputPath);
+      } on FileSystemException catch (e) {
+        debugPrint('Could not save download progress: $e');
+      }
       rethrow;
     }
+  }
+
+  /// Identifies a playlist's content, so a partial file is only continued
+  /// with the same segments. Leaves out hosts and queries, which change when
+  /// the stream is looked up again.
+  static String _fingerprint(HlsMediaPlaylist media, String playlist) {
+    String name(Uri uri) =>
+        uri.pathSegments.isEmpty ? '' : uri.pathSegments.last;
+    final durations = RegExp(r'#EXTINF:([\d.]+)')
+        .allMatches(playlist)
+        .map((m) => m.group(1))
+        .join(',');
+    final digest = SHA256Digest().process(utf8.encode([
+      media.segments.length,
+      durations,
+      for (final s in media.segments) name(s.uri),
+    ].join('|')));
+    return base64.encode(digest);
+  }
+
+  static Future<({int segments, int bytes})?> _savedProgress(
+      File part, File state, String fingerprint) async {
+    try {
+      if (!await part.exists() || !await state.exists()) return null;
+      final json = jsonDecode(await state.readAsString()) as Map;
+      final segments = json['segments'] as int, bytes = json['bytes'] as int;
+      if (json['fingerprint'] != fingerprint ||
+          segments <= 0 ||
+          await part.length() < bytes) {
+        return null;
+      }
+      return (segments: segments, bytes: bytes);
+    } catch (e) {
+      debugPrint('Starting over, saved progress is unreadable: $e');
+      return null;
+    }
+  }
+
+  /// The qualities in a master playlist, from high to low. Empty if it's not
+  /// a master playlist, or if the audio is separate and a single quality
+  /// would play without sound.
+  static List<HlsVariant> variants(String master, Uri masterUri) {
+    if (RegExp(r'#EXT-X-MEDIA:.*TYPE=AUDIO.*URI=').hasMatch(master)) {
+      return const [];
+    }
+    final byHeight = <int, HlsVariant>{};
+    final lines = master.split('\n').map((l) => l.trim()).toList();
+    for (var i = 0; i < lines.length; i++) {
+      if (!lines[i].startsWith('#EXT-X-STREAM-INF')) continue;
+      int? number(String pattern) =>
+          int.tryParse(RegExp(pattern).firstMatch(lines[i])?.group(1) ?? '');
+      final height = number(r'RESOLUTION=\d+x(\d+)');
+      final bandwidth = number(r'[:,]BANDWIDTH=(\d+)') ?? 0;
+      final uri = lines.skip(i + 1).firstWhere(
+          (l) => l.isNotEmpty && !l.startsWith('#'),
+          orElse: () => '');
+      if (height == null || uri.isEmpty) continue;
+      final known = byHeight[height];
+      if (known == null || bandwidth > known.bandwidth) {
+        byHeight[height] =
+            HlsVariant(height, bandwidth, masterUri.resolve(uri));
+      }
+    }
+    return byHeight.values.toList()
+      ..sort((a, b) => b.height.compareTo(a.height));
   }
 
   /// Picks the highest-bandwidth variant of a master playlist.
@@ -235,7 +354,10 @@ class HlsDownloader {
       Uri uri, Map<String, String> headers, CancelToken? cancelToken) async {
     final response = await _withRetry(() => _dio.getUri<String>(
           uri,
-          options: Options(responseType: ResponseType.plain, headers: headers),
+          options: Options(
+              responseType: ResponseType.plain,
+              headers: headers,
+              receiveTimeout: _stallTimeout),
           cancelToken: cancelToken,
         ));
     return response.data ?? '';
@@ -245,7 +367,10 @@ class HlsDownloader {
       Uri uri, Map<String, String> headers, CancelToken? cancelToken) async {
     final response = await _withRetry(() => _dio.getUri<List<int>>(
           uri,
-          options: Options(responseType: ResponseType.bytes, headers: headers),
+          options: Options(
+              responseType: ResponseType.bytes,
+              headers: headers,
+              receiveTimeout: _stallTimeout),
           cancelToken: cancelToken,
         ));
     return Uint8List.fromList(response.data ?? const []);
@@ -258,9 +383,10 @@ class HlsDownloader {
         return await request();
       } on DioException catch (e) {
         final status = e.response?.statusCode ?? 0;
-        final permanent = CancelToken.isCancel(e) || (status >= 400 && status < 500);
-        if (permanent || attempt >= 3) rethrow;
-        await Future<void>.delayed(Duration(seconds: attempt));
+        final permanent = CancelToken.isCancel(e) ||
+            (status >= 400 && status < 500 && status != 408 && status != 429);
+        if (permanent || attempt >= 5) rethrow;
+        await Future<void>.delayed(Duration(seconds: 1 << (attempt - 1)));
       }
     }
   }

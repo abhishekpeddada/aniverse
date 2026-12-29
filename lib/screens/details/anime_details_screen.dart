@@ -10,6 +10,7 @@ import '../../models/episode_model.dart';
 import '../../models/anime_model.dart';
 import '../../models/download_model.dart';
 import '../../services/raiden_api_service.dart';
+import '../../services/stream_settings.dart';
 import '../../providers/history_provider.dart';
 import '../../utils/playback_rules.dart';
 import '../player/video_player_screen.dart';
@@ -39,6 +40,14 @@ class _AnimeDetailsScreenState extends ConsumerState<AnimeDetailsScreen> {
   bool _downloadingAll = false;
   final TextEditingController _searchController = TextEditingController();
   String _searchQuery = '';
+
+  @override
+  void initState() {
+    super.initState();
+    if (!widget.animeId.startsWith('raiden_')) {
+      ref.read(animeApiServiceProvider).prepareStreams(widget.animeId);
+    }
+  }
 
   @override
   void dispose() {
@@ -649,10 +658,13 @@ class _AnimeDetailsScreenState extends ConsumerState<AnimeDetailsScreen> {
           headers = RaidenApiService.streamHeaders;
         }
       } else {
-        final sources = await container.read(episodeSourcesWithTypeProvider((
+        final sourcesProvider = episodeSourcesWithTypeProvider((
           episodeId: episode.id,
           translationType: translationType, // Use selected type
-        )).future);
+        ));
+        final sources = await container.read(sourcesProvider.future);
+        // Don't remember a failed lookup, so trying again can succeed.
+        if (sources == null) container.invalidate(sourcesProvider);
 
         if (sources != null &&
             sources['sources'] != null &&
@@ -672,8 +684,13 @@ class _AnimeDetailsScreenState extends ConsumerState<AnimeDetailsScreen> {
           } else {
             // HLS streams are saved segment by segment. Label them by
             // sub/dub so a resumed download fetches the same stream type.
-            source = sourcesList.first;
-            quality = translationType;
+            // The same goes for the picture quality.
+            final settings = await StreamSettings.load();
+            source = sourcesList[StreamSettings.pickSource(
+                sourcesList, settings.downloadHeight)];
+            quality = source['height'] == null
+                ? translationType
+                : '$translationType ${source['quality']}';
           }
           downloadUrl = source['url'] as String?;
           headers = (source['headers'] as Map?)?.cast<String, String>();

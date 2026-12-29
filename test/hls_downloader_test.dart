@@ -92,7 +92,7 @@ seg2.m4s
     await dir.delete(recursive: true);
   });
 
-  test('download fails cleanly and leaves no partial file', () async {
+  test('a failed download is continued, even from another host', () async {
     final dio = Dio()
       ..httpClientAdapter = _FakeAdapter({
         'https://cdn.example/hls/master.m3u8':
@@ -112,8 +112,73 @@ seg2.m4s
       throwsA(isA<DioException>()),
     );
     expect(File(out).existsSync(), isFalse);
-    expect(File('$out.part').existsSync(), isFalse);
+    expect(await File('$out.part').readAsString(), 'a');
+
+    // Written after the last save, e.g. when the app was killed.
+    await File('$out.part').writeAsString('junk', mode: FileMode.append);
+
+    // seg0 isn't served here, so asking for it again would fail.
+    final retry = Dio()
+      ..httpClientAdapter = _FakeAdapter({
+        'https://other.example/x/master.m3u8':
+            '#EXTM3U\n#EXTINF:1,\nseg0.ts?t=2\n#EXTINF:1,\nmissing.ts?t=2\n#EXTINF:1,\nseg2.ts?t=2',
+        'https://other.example/x/missing.ts?t=2': 'b',
+        'https://other.example/x/seg2.ts?t=2': 'c',
+      });
+    final progress = <int>[];
+    await HlsDownloader(retry).download(
+      playlistUrl: 'https://other.example/x/master.m3u8',
+      outputPath: out,
+      headers: const {},
+      onProgress: (done, total, bytes) => progress.add(done),
+    );
+    expect(await File(out).readAsString(), 'abc');
+    expect(progress, [1, 2, 3]);
+    expect(dir.listSync().length, 1);
     await dir.delete(recursive: true);
+  });
+
+  test('a partial file of a different stream is not continued', () async {
+    final dir = await Directory.systemTemp.createTemp('hls_test');
+    final out = '${dir.path}/out.ts';
+    await File('$out.part').writeAsString('old');
+    await File('$out.part.json')
+        .writeAsString('{"fingerprint":"x","segments":1,"bytes":3}');
+    final dio = Dio()
+      ..httpClientAdapter = _FakeAdapter({
+        'https://cdn.example/hls/master.m3u8':
+            '#EXTM3U\n#EXTINF:1,\nseg0.ts\n#EXTINF:1,\nseg1.ts',
+        'https://cdn.example/hls/seg0.ts': 'a',
+        'https://cdn.example/hls/seg1.ts': 'b',
+      });
+    await HlsDownloader(dio).download(
+      playlistUrl: 'https://cdn.example/hls/master.m3u8',
+      outputPath: out,
+      headers: const {},
+    );
+    expect(await File(out).readAsString(), 'ab');
+    await dir.delete(recursive: true);
+  });
+
+  test('variants are sorted, and skipped when the audio is separate', () {
+    const master = '''
+#EXTM3U
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1,BANDWIDTH=900000,RESOLUTION=640x360
+360.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=5300000,RESOLUTION=1920x1080
+1080.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720
+720.m3u8
+''';
+    final variants = HlsDownloader.variants(master, base);
+    expect(variants.map((v) => v.height), [1080, 720, 360]);
+    expect(variants.last.bandwidth, 900000);
+    expect(variants.first.uri.toString(), 'https://cdn.example/hls/1080.m3u8');
+    expect(
+        HlsDownloader.variants(
+            '$master#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",URI="a.m3u8"', base),
+        isEmpty);
+    expect(HlsDownloader.variants('#EXTM3U\n#EXTINF:1,\na.ts', base), isEmpty);
   });
 
   test('decryptSegment reverses AES-128-CBC with PKCS7', () {

@@ -1,29 +1,41 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:cronet_http/cronet_http.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'hls_downloader.dart';
+import 'stream_settings.dart';
 
 /// A failure while resolving a stream on hianime, with a message meant for
 /// the player's error screen.
 class HianimeException implements Exception {
-  HianimeException(this.message);
+  HianimeException(this.message, {this.siteProblem = false});
 
   final String message;
+
+  /// Whether the site itself didn't answer as expected, so another address is
+  /// worth trying. False when it did, e.g. the episode doesn't exist.
+  final bool siteProblem;
 
   @override
   String toString() => message;
 }
 
-/// Episode stream lookup on hianime.at, ported from ani-cli's current
+/// Episode stream lookup on hianime, ported from ani-cli's current
 /// provider (`hianime_search`, `hianime_episodes`, `hianime_m3u8`).
 ///
 /// hianime sits behind Cloudflare, which rejects clients without a browser
 /// TLS fingerprint (ani-cli needs curl-impersonate). On Android the requests
 /// go through Cronet, Chromium's network stack, for the same reason.
+///
+/// The site's address comes from [StreamSettings]; see [ProviderAddresses].
 class HianimeService {
-  static const baseUrl = 'https://hianime.at';
+  HianimeService({http.Client? client}) : _client = client;
+
   static const userAgent =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
@@ -32,8 +44,14 @@ class HianimeService {
   static const _embedKey = 'otaku-embed-v1';
 
   http.Client? _client;
-  final Map<String, String> _showCache = {};
-  final Map<String, Map<String, String>> _episodeCache = {};
+
+  /// Show lookups by catalogue id, including those still running, so opening
+  /// an episode reuses the lookup its details page started.
+  final Map<String, Future<_Show>> _shows = {};
+
+  /// Where an address redirected to, once that place turned out to work.
+  final Map<String, String> _movedTo = {};
+  final Map<String, String> _redirects = {};
 
   http.Client get _http => _client ??= _createClient();
 
@@ -53,65 +71,184 @@ class HianimeService {
     return http.Client();
   }
 
-  /// Finds the show matching [titles] and returns the HLS stream for
-  /// [episodeNumber] in [translationType] ('sub' or 'dub').
+  /// Returns the HLS stream for [episodeNumber] in [translationType] ('sub' or
+  /// 'dub') as one source per quality, from high to low.
+  ///
+  /// [showId] identifies the show in the app's catalogue. [titles] is only
+  /// called when the show hasn't been found on the site before.
   Future<List<Map<String, dynamic>>> getSources({
-    required List<String> titles,
+    required String showId,
+    required Future<List<String>> Function() titles,
     required String episodeNumber,
     required String translationType,
   }) async {
-    final slug = await _findShow(titles);
-    final episodes = await _episodes(slug);
+    final server = await _onSite((base) async {
+      var show = await _show(base, showId, titles);
+      var episodeId = _matchEpisode(show.episodes, episodeNumber);
+      if (episodeId == null && !show.fresh) {
+        // It may have been released since the list was loaded.
+        _shows.remove(showId);
+        show = await _show(base, showId, titles);
+        episodeId = _matchEpisode(show.episodes, episodeNumber);
+      }
+      if (episodeId == null) {
+        throw HianimeException('Episode $episodeNumber not found on hianime '
+            '(${show.slug} has ${show.episodes.length} episodes)');
+      }
+      return _server(base, episodeId, translationType);
+    });
 
-    final episodeId = _matchEpisode(episodes, episodeNumber);
-    if (episodeId == null) {
-      throw HianimeException(
-          'Episode $episodeNumber not found on hianime ($slug has ${episodes.length} episodes)');
+    final stream = await _stream(server);
+    final headers = {'Referer': stream.referer, 'User-Agent': userAgent};
+    final common = {
+      'isM3U8': true,
+      'sourceName': 'hianime',
+      'priority': 0,
+      'headers': headers,
+      if (stream.subtitleUrl != null) 'subtitle': stream.subtitleUrl,
+      // MyAnimeList id, used to look up intro/outro skip times.
+      if (stream.malId != null) 'malId': stream.malId,
+    };
+
+    // Given the master playlist, the player probes every quality one after
+    // the other before it starts. Handing it a single quality avoids that.
+    var variants = const <HlsVariant>[];
+    try {
+      variants = HlsDownloader.variants(
+          await _get(stream.url, referer: stream.referer),
+          Uri.parse(stream.url));
+    } catch (e) {
+      debugPrint('Could not read the qualities, using the master playlist: $e');
     }
-
-    final stream = await _stream(episodeId, translationType);
+    if (variants.isEmpty) {
+      return [
+        {...common, 'url': stream.url, 'quality': 'Auto'},
+      ];
+    }
     return [
-      {
-        'url': stream.url,
-        'quality': 'Auto',
-        'isM3U8': true,
-        'sourceName': 'hianime',
-        'priority': 0,
-        'headers': {
-          'Referer': stream.referer,
-          'User-Agent': userAgent,
+      for (final v in variants)
+        {
+          ...common,
+          'url': v.uri.toString(),
+          'quality': '${v.height}p',
+          'height': v.height,
         },
-        if (stream.subtitleUrl != null) 'subtitle': stream.subtitleUrl,
-        // MyAnimeList id, used to look up intro/outro skip times.
-        if (stream.malId != null) 'malId': stream.malId,
-      },
     ];
   }
 
-  Future<String> _findShow(List<String> titles) async {
-    final cacheKey = titles.join('|');
-    final cached = _showCache[cacheKey];
-    if (cached != null) return cached;
+  /// Looks the show up ahead of time, so its episodes start sooner.
+  Future<void> prepare(
+          String showId, Future<List<String>> Function() titles) =>
+      _onSite((base) => _show(base, showId, titles));
 
-    String? fallback;
-    for (final title in titles) {
-      final page = await _get(
-          '$baseUrl/search?keyword=${Uri.encodeQueryComponent(title)}');
-      final results = parseSearch(page);
-      if (results.isEmpty) continue;
+  /// Checks that [address] is a working hianime site. Returns where it ended
+  /// up, which differs from [address] if the site moved.
+  Future<String> test(String address) async {
+    final page = await _get('$address/search?keyword=naruto');
+    if (parseSearch(page).isEmpty) {
+      throw HianimeException('Not a hianime site', siteProblem: true);
+    }
+    return _redirects[address] ?? address;
+  }
 
-      fallback ??= results.first.slug;
-      final best = _bestMatch(results, titles);
-      if (best != null) {
-        _showCache[cacheKey] = best;
-        return best;
+  /// Runs [lookup] with the chosen address or, in automatic mode, with each
+  /// known address until one works.
+  Future<T> _onSite<T>(Future<T> Function(String base) lookup) async {
+    final chosen = (await StreamSettings.load()).provider;
+    final auto = chosen == StreamSettings.automatic;
+    final tried = <String>{};
+    Object? error;
+    StackTrace? stack;
+
+    Future<T?> attempt(List<String> addresses) async {
+      for (final address in addresses) {
+        final base = _movedTo[address] ?? address;
+        if (!tried.add(base)) continue;
+        try {
+          final result = await lookup(base);
+          final moved = _redirects[base];
+          if (moved != null) _movedTo[address] = moved;
+          if (auto) await ProviderAddresses.setWorking(moved ?? base);
+          return result;
+        } catch (e, s) {
+          if (e is HianimeException && !e.siteProblem) rethrow;
+          debugPrint('⚠️ $base failed: $e');
+          error = e;
+          stack = s;
+        }
+      }
+      return null;
+    }
+
+    var result = await attempt(
+        auto ? await ProviderAddresses.candidates() : [chosen]);
+    if (result == null && auto) {
+      await ProviderAddresses.refresh();
+      result = await attempt(await ProviderAddresses.presets());
+    }
+    if (result != null) return result;
+    Error.throwWithStackTrace(error!, stack!);
+  }
+
+  Future<_Show> _show(
+      String base, String showId, Future<List<String>> Function() titles) {
+    final known = _shows[showId];
+    if (known != null) {
+      return known.then((s) => _Show(s.slug, s.episodes, fresh: false));
+    }
+    final lookup = _findShow(base, showId, titles);
+    _shows[showId] = lookup;
+    lookup.then((_) {}, onError: (_) {
+      if (identical(_shows[showId], lookup)) _shows.remove(showId);
+    });
+    return lookup;
+  }
+
+  Future<_Show> _findShow(String base, String showId,
+      Future<List<String>> Function() titles) async {
+    final prefs = await SharedPreferences.getInstance();
+    final key = 'hianime_slug_$showId';
+    final saved = prefs.getString(key);
+    if (saved != null) {
+      try {
+        final episodes = await _episodes(base, saved);
+        if (episodes.isNotEmpty) return _Show(saved, episodes);
+      } on HianimeException catch (e) {
+        debugPrint('Saved show $saved is gone, searching again: $e');
       }
     }
 
-    if (fallback != null) {
-      _showCache[cacheKey] = fallback;
-      return fallback;
+    final found = await _search(base, await titles());
+    final episodes = await _episodes(base, found.slug);
+    if (episodes.isEmpty) {
+      throw HianimeException('No episodes listed on hianime for ${found.slug}');
     }
+    if (found.matched) await prefs.setString(key, found.slug);
+    return _Show(found.slug, episodes);
+  }
+
+  Future<({String slug, bool matched})> _search(
+      String base, List<String> titles) async {
+    String? fallback;
+    for (final title in titles) {
+      final page =
+          await _get('$base/search?keyword=${Uri.encodeQueryComponent(title)}');
+      final results = parseSearch(page);
+      if (results.isEmpty) {
+        // A parked or replaced domain also answers, just not with this site.
+        if (!page.contains('film_list') && !page.contains('main-sidebar')) {
+          throw HianimeException('$base is not a hianime site',
+              siteProblem: true);
+        }
+        continue;
+      }
+
+      fallback ??= results.first.slug;
+      final best = _bestMatch(results, titles);
+      if (best != null) return (slug: best, matched: true);
+    }
+
+    if (fallback != null) return (slug: fallback, matched: false);
     throw HianimeException('No hianime results for "${titles.first}"');
   }
 
@@ -165,20 +302,10 @@ class HianimeService {
   }
 
   /// Returns episode number -> episode id for the show [slug].
-  Future<Map<String, String>> _episodes(String slug) async {
-    final cached = _episodeCache[slug];
-    if (cached != null) return cached;
-
-    final showId = slug.split('-').last;
-    final episodes = parseEpisodes(
-        await _get('$baseUrl/api/theme/episode/list/$showId'), slug);
-
-    if (episodes.isEmpty) {
-      throw HianimeException('No episodes listed on hianime for $slug');
-    }
-    _episodeCache[slug] = episodes;
-    return episodes;
-  }
+  Future<Map<String, String>> _episodes(String base, String slug) async =>
+      parseEpisodes(
+          await _get('$base/api/theme/episode/list/${slug.split('-').last}'),
+          slug);
 
   /// Parses the episode list response as episode number -> episode id.
   @visibleForTesting
@@ -207,13 +334,10 @@ class HianimeService {
     return null;
   }
 
-  Future<({String url, String referer, String? subtitleUrl, String? malId})>
-      _stream(
-    String episodeId,
-    String translationType,
-  ) async {
-    final servers = parseServers(await _get(
-        '$baseUrl/api/theme/episode/servers?episodeId=$episodeId'));
+  Future<({String type, String name, String hash})> _server(
+      String base, String episodeId, String translationType) async {
+    final servers = parseServers(
+        await _get('$base/api/theme/episode/servers?episodeId=$episodeId'));
 
     // Only the ZokoAnime embed uses the player ani-cli knows how to decode.
     final server = servers
@@ -226,7 +350,11 @@ class HianimeService {
           : 'No ZokoAnime $translationType server (found: '
               '${available.map((s) => s.name).join(', ')})');
     }
+    return server;
+  }
 
+  Future<({String url, String referer, String? subtitleUrl, String? malId})>
+      _stream(({String type, String name, String hash}) server) async {
     final embedUrl = utf8.decode(base64.decode(base64.normalize(server.hash)));
     final origin = RegExp(r'^(https?://[^/]*)').firstMatch(embedUrl)?.group(1);
     if (origin == null) {
@@ -329,12 +457,20 @@ class HianimeService {
       if (referer != null) 'Referer': referer,
     }).timeout(const Duration(seconds: 15));
 
+    // Remember where the site moved to, to skip the redirect next time.
+    if (response case http.BaseResponseWithUrl(url: final end)
+        when end.host != uri.host && end.scheme == 'https') {
+      _redirects[uri.origin] = end.origin;
+    }
+
     final body = utf8.decode(response.bodyBytes, allowMalformed: true);
     if (body.contains('<title>Just a moment')) {
-      throw HianimeException('Blocked by Cloudflare at ${uri.host}');
+      throw HianimeException('Blocked by Cloudflare at ${uri.host}',
+          siteProblem: true);
     }
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw HianimeException('HTTP ${response.statusCode} from ${uri.host}');
+      throw HianimeException('HTTP ${response.statusCode} from ${uri.host}',
+          siteProblem: true);
     }
     return body;
   }
@@ -346,4 +482,15 @@ class HianimeService {
       .replaceAll('&#039;', "'")
       .replaceAll('&quot;', '"')
       .replaceAll('&amp;', '&');
+}
+
+/// A show found on the site and its episodes (number -> episode id).
+class _Show {
+  _Show(this.slug, this.episodes, {this.fresh = true});
+
+  final String slug;
+  final Map<String, String> episodes;
+
+  /// Whether the episode list was loaded for this request.
+  final bool fresh;
 }

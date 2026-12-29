@@ -9,6 +9,7 @@ import '../screens/lists/favorites_screen.dart';
 import '../screens/profile/profile_screen.dart';
 import '../screens/auth/login_screen.dart';
 import '../screens/settings/notification_settings_screen.dart';
+import '../screens/settings/streaming_settings_screen.dart';
 import 'dart:io';
 
 class AppDrawer extends ConsumerWidget {
@@ -146,6 +147,21 @@ class AppDrawer extends ConsumerWidget {
                 context,
                 MaterialPageRoute(
                     builder: (context) => const NotificationSettingsScreen()),
+              );
+            },
+          ),
+          _buildDrawerItem(
+            context,
+            icon: Icons.tune,
+            title: 'Streaming',
+            route: '/streaming-settings',
+            currentRoute: currentRoute,
+            onTap: () {
+              Navigator.pop(context);
+              Navigator.push(
+                context,
+                MaterialPageRoute(
+                    builder: (context) => const StreamingSettingsScreen()),
               );
             },
           ),

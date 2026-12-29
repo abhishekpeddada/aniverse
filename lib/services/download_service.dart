@@ -13,6 +13,7 @@ import 'download_storage_service.dart';
 import 'anime_api_service.dart';
 import 'hls_downloader.dart';
 import 'aniskip_service.dart';
+import 'stream_settings.dart';
 
 class DownloadService {
   final Dio _dio;
@@ -825,7 +826,7 @@ class DownloadService {
 
       final result = await _animeApi.getEpisodeSources(
         download.episodeId,
-        translationType: download.quality == 'dub' ? 'dub' : 'sub',
+        translationType: download.quality.startsWith('dub') ? 'dub' : 'sub',
       );
       final sources = List<Map<String, dynamic>>.from(
           (result?['sources'] as List?) ?? const []);
@@ -833,7 +834,12 @@ class DownloadService {
         throw StateError(_animeApi.lastSourceError ?? 'No sources found');
       }
 
-      final source = sources.first;
+      // The same quality as before: the label is e.g. "sub 720p", or just
+      // "sub" for the best one.
+      final height = int.tryParse(
+          RegExp(r'(\d+)p').firstMatch(download.quality)?.group(1) ?? '');
+      final source = sources[
+          StreamSettings.pickSource(sources, height ?? StreamSettings.best)];
       final url = source['url'] as String;
       final headers =
           Map<String, String>.from((source['headers'] as Map?) ?? _defaultHeaders);
@@ -897,14 +903,38 @@ class DownloadService {
     }
   }
 
-  Future<void> cancelDownload(String downloadId) async {
+  /// Stops a running download and waits until it no longer touches its files
+  /// or its record.
+  Future<void> _stop(String downloadId) async {
     _cancelTokens[downloadId]?.cancel();
+    for (var i = 0; i < 200 && _processingIds.contains(downloadId); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+  }
+
+  /// Deletes the partial file of a download that never finished.
+  Future<void> _deletePartial(Download download) async {
+    if (download.filePath != null) return;
+    final root = await _getDownloadPath();
+    final path = await _filePathFor(download);
+    await HlsDownloader.deletePartial(path);
+    // Another download may be about to write to the show's folder.
+    if (!_storage
+        .getAllDownloads()
+        .any((d) => d.id != download.id && d.animeId == download.animeId)) {
+      DownloadFiles.removeFolderIfEmpty(root, path);
+    }
+  }
+
+  Future<void> cancelDownload(String downloadId) async {
+    await _stop(downloadId);
     final download = _storage.getDownload(downloadId);
 
     if (download != null) {
       if (download.filePath != null && File(download.filePath!).existsSync()) {
         await File(download.filePath!).delete();
       }
+      await _deletePartial(download);
       await _storage.updateDownload(
         download.copyWith(status: DownloadStatus.cancelled),
       );
@@ -914,7 +944,9 @@ class DownloadService {
   }
 
   Future<void> deleteDownload(String downloadId) async {
+    await _stop(downloadId);
     final download = _storage.getDownload(downloadId);
+    if (download != null) await _deletePartial(download);
 
     if (download != null && download.filePath != null) {
       final file = File(download.filePath!);

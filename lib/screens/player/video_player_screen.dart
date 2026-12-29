@@ -19,6 +19,7 @@ import '../../providers/storage_provider.dart';
 import '../../providers/raiden_provider.dart';
 import '../../providers/auth_provider.dart';
 import '../../services/aniskip_service.dart';
+import '../../services/stream_settings.dart';
 import '../../services/download_service.dart';
 import '../../services/firestore_service.dart';
 import '../../models/episode_model.dart';
@@ -114,6 +115,7 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
   int? _nextCountdown;
   Timer? _nextTimer;
   bool _autoNextHandled = false;
+  bool _nextPrepared = false;
   static const _autoNextSeconds = 5;
 
   /// Intro/outro segments from AniSkip, and the one under the playhead.
@@ -845,15 +847,19 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
       debugPrint(
           '🎬 Fetching video sources for: ${widget.episodeId} (type: $_translationType)');
 
-      final sources = await ref.read(episodeSourcesWithTypeProvider((
+      final sourcesProvider = episodeSourcesWithTypeProvider((
         episodeId: widget.episodeId,
         translationType: _translationType,
-      )).future);
+      ));
+      final sources = await ref.read(sourcesProvider.future);
+      if (!mounted) return;
 
       if (sources == null ||
           sources['sources'] == null ||
           (sources['sources'] as List).isEmpty) {
         final reason = ref.read(animeApiServiceProvider).lastSourceError;
+        // Don't remember a failed lookup, so trying again can succeed.
+        ref.invalidate(sourcesProvider);
         setState(() {
           hasError = true;
           errorMessage = 'No video sources available for $_translationType'
@@ -864,6 +870,8 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
 
       _availableSources =
           List<Map<String, dynamic>>.from(sources['sources'] as List);
+      _currentSourceIndex = StreamSettings.pickSource(
+          _availableSources, (await StreamSettings.load()).streamHeight);
       debugPrint('✅ Loaded ${_availableSources.length} sources');
 
       await _playCurrentSource();
@@ -1087,6 +1095,23 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
     }
   }
 
+  /// Looks up the next episode's stream shortly before this one ends, so it
+  /// starts without the wait.
+  void _prepareNextEpisode() {
+    final next = _nextEpisode;
+    if (next == null || _nextPrepared || !mounted) return;
+    _nextPrepared = true;
+    final download = ref.read(downloadByAnimeAndEpisodeProvider(
+        (animeId: widget.animeId, episodeNumber: next.number)));
+    if (download?.filePath != null) return;
+    final container = ProviderScope.containerOf(context, listen: false);
+    final sources = episodeSourcesWithTypeProvider(
+        (episodeId: next.id, translationType: 'sub'));
+    container.read(sources.future).then((found) {
+      if (found == null) container.invalidate(sources);
+    }).ignore();
+  }
+
   void _onEpisodeCompleted() {
     if (_autoNextHandled || _nextEpisode == null || !mounted) return;
     _autoNextHandled = true;
@@ -1171,6 +1196,10 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
 
         if (position.inSeconds % 5 == 0) {
           _saveWatchHistory(position, duration);
+        }
+
+        if (duration - position < const Duration(minutes: 3)) {
+          _prepareNextEpisode();
         }
       }
 

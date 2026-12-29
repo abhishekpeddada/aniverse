@@ -225,12 +225,10 @@ class AnimeApiService {
 
       // The catalog comes from AllAnime, but its stream endpoint is gone, so
       // streams are resolved on hianime (ani-cli's provider) by show title.
-      stage = 'looking up the show title';
-      final titles = await _showTitles(showId);
-
       stage = 'fetching the stream from hianime';
       final sources = await _hianime.getSources(
-        titles: titles,
+        showId: showId,
+        titles: () => _showTitles(showId),
         episodeNumber: episodeString,
         translationType: translationType,
       );
@@ -247,6 +245,19 @@ class AnimeApiService {
       return null;
     }
   }
+
+  /// Finds the show on the streaming site ahead of time, so playing one of its
+  /// episodes starts sooner. Failures are left for the player to report.
+  Future<void> prepareStreams(String showId) async {
+    try {
+      await _hianime.prepare(showId, () => _showTitles(showId));
+    } catch (e) {
+      debugPrint('Could not prepare streams for $showId: $e');
+    }
+  }
+
+  /// See [HianimeService.test].
+  Future<String> testProvider(String address) => _hianime.test(address);
 
   /// Titles to search hianime with: AllAnime's name first, then the English
   /// and alternative names when the API provides them.
